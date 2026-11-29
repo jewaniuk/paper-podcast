@@ -1,9 +1,9 @@
 # paper-podcast
 
-Tools for a Zotero paper library and a daily two-host podcast of one unread paper.
+Tools for a Zotero paper library and a daily two-host podcast of one unread paper, about 10 minutes, with one skeptical host.
 
 - `paper-podcast enrich` adds OpenAlex keywords and `group/<last author>` as automatic tags to items changed since the last run, and `to-read` to any item with neither `to-read` nor `read`
-- `paper-podcast podcast` makes one episode into iCloud Drive `Podcasts/` and tags the item `podcasted`
+- `paper-podcast podcast` makes one episode of an unread paper (never an article) into iCloud Drive `Podcasts/` and tags the item `podcasted`
 - `paper-podcast podcast --item <key> --pdf <path>` makes the episode from a PDF you downloaded instead of fetching one
 - `paper-podcast backfill-read [--apply]` one-time: tags `read` on every item lacking `to-read` (dry run unless `--apply`)
 - `paper-podcast pause` / `resume` create / remove `Podcasts/paused`, which stops `podcast` (it can also be done in the iOS Files app)

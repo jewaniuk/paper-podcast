@@ -3,7 +3,6 @@
 import re
 import time
 import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
 
 import httpx
 
@@ -199,39 +198,6 @@ def unpaywall_pdf(doi: str, email: str) -> bytes | None:
         return None
     response = HTTP.get(location["url_for_pdf"])
     return response.content if _is_pdf(response) else None
-
-
-class _TextExtractor(HTMLParser):
-    SKIP = {"script", "style", "nav", "header", "footer", "aside"}
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-        self._skip = 0
-
-    def handle_starttag(self, tag: str, attrs: list) -> None:
-        self._skip += tag in self.SKIP
-
-    def handle_endtag(self, tag: str) -> None:
-        self._skip -= tag in self.SKIP and self._skip > 0
-
-    def handle_data(self, data: str) -> None:
-        if not self._skip and data.strip():
-            self.parts.append(data.strip())
-
-
-def page_text(url: str) -> str:
-    """Fetches a web page and returns its visible text.
-
-    Args:
-        url: An article url.
-
-    Returns:
-        Text with scripts, navigation and footers removed.
-    """
-    extractor = _TextExtractor()
-    extractor.feed(HTTP.get(url).text)
-    return "\n".join(extractor.parts)
 
 
 def published_doi(arxiv_id: str) -> str | None:

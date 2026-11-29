@@ -103,6 +103,11 @@ def test_eligible_skips_podcasted_and_no_pdf():
     assert [i["data"]["title"] for i in podcast.eligible(items)] == ["ok"]
 
 
+def test_eligible_skips_articles():
+    items = [_item("journalArticle", "paper", ["to-read"]), _item("magazineArticle", "news", ["to-read"])]
+    assert [i["data"]["title"] for i in podcast.eligible(items)] == ["paper"]
+
+
 def test_file_name():
     item = {"data": {"title": 'A: b/c "d"', "date": "2024-05-01", "creators": [{"lastName": "Thomas"}]}}
     assert podcast.file_name(item, date(2026, 11, 14)) == "2026-11-14 Thomas 2024 - A bc d.mp3"

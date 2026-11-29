@@ -21,7 +21,7 @@ from mutagen.id3 import COMM, ID3, TIT2, TPE1, WOAF
 from paper_podcast import sources
 from paper_podcast.config import GEMINI_TEXT_MODEL, GEMINI_TTS_MODEL, PODCASTS_DIR, env
 from paper_podcast.identifiers import arxiv_id
-from paper_podcast.pick import to_read
+from paper_podcast.pick import split_kinds, to_read
 from paper_podcast.zotero import Zotero
 
 T = TypeVar("T")
@@ -64,16 +64,17 @@ def set_paused(paused: bool, directory: Path = PODCASTS_DIR) -> None:
 
 
 def eligible(items: list[dict]) -> list[dict]:
-    """Unread items that haven't been podcasted or marked as lacking a PDF.
+    """Unread papers that haven't been podcasted or marked as lacking a PDF.
 
     Args:
         items: Zotero item dicts.
 
     Returns:
-        The items that may still be picked.
+        The papers that may still be picked; articles never are.
     """
     skip = {"podcasted", "no-pdf"}
-    return [i for i in to_read(items) if not skip & {t["tag"] for t in i["data"].get("tags", [])}]
+    papers, _ = split_kinds(to_read(items))
+    return [i for i in papers if not skip & {t["tag"] for t in i["data"].get("tags", [])}]
 
 
 def file_name(item: dict, today: date) -> str:
@@ -108,19 +109,14 @@ def pdf_text(pdf: bytes) -> str:
 
 
 def get_text(data: dict) -> str | None:
-    """Gets the source text: the PDF for papers, the web page for articles.
-
-    PDF order is publisher, arXiv, Unpaywall.
+    """Gets a paper's text from its PDF, trying publisher, arXiv, then Unpaywall.
 
     Args:
         data: The `data` dict of a Zotero item.
 
     Returns:
-        Text, or None if no PDF could be had (or the page is empty).
+        Text, or None if no PDF could be had.
     """
-    if data["itemType"] == "magazineArticle":
-        text = sources.page_text(data["url"])
-        return text if len(text) > 1000 else None
     doi = data.get("DOI")
     aid = arxiv_id(data.get("url", ""))
     attempts = [
@@ -164,15 +160,13 @@ def write_script(client: genai.Client, data: dict, text: str) -> str:
     Args:
         client: Gemini client.
         data: The item's `data` dict.
-        text: Paper or article text.
+        text: Paper text.
 
     Returns:
         The script, one `Alex:`/`Sam:` line per turn.
     """
-    kind = "news article" if data["itemType"] == "magazineArticle" else "research paper"
     prompt = (
         PROMPT_FILE.read_text()
-        .replace("{kind}", kind)
         .replace("{title}", data["title"])
         .replace("{text}", text[:200_000])  # replace, not format, so braces in the paper are safe
     )
@@ -290,7 +284,8 @@ def run(directory: Path = PODCASTS_DIR, only_key: str | None = None, pdf: Path |
     Args:
         directory: The iCloud `Podcasts/` directory.
         only_key: Zotero item key to make the episode from, for testing; skips
-            the random pick and the `to-read` and `podcasted` checks.
+            the random pick and the `to-read` and `podcasted` checks, but an
+            article still yields no episode.
         pdf: A PDF the user downloaded, used instead of the source chain; needs
             `only_key` to say which item it belongs to.
     """
@@ -299,7 +294,7 @@ def run(directory: Path = PODCASTS_DIR, only_key: str | None = None, pdf: Path |
         return
     zotero = Zotero()
     items = zotero.items()
-    pool = [i for i in items if i["key"] == only_key] if only_key else eligible(items)
+    pool = [i for i in split_kinds(items)[0] if i["key"] == only_key] if only_key else eligible(items)
     random.shuffle(pool)
     for item in pool:
         item = upgrade_preprint(zotero, item)
