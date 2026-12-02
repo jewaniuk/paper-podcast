@@ -19,7 +19,7 @@ from google.genai._interactions import InternalServerError  # the Interactions A
 from mutagen.id3 import COMM, ID3, TIT2, TPE1, WOAF
 
 from paper_podcast import sources
-from paper_podcast.config import GEMINI_TEXT_MODEL, GEMINI_TTS_MODEL, PODCASTS_DIR, env
+from paper_podcast.config import GEMINI_TEXT_MODELS, GEMINI_TTS_MODEL, PODCASTS_DIR, env
 from paper_podcast.identifiers import arxiv_id
 from paper_podcast.pick import split_kinds, to_read
 from paper_podcast.zotero import Zotero
@@ -29,7 +29,7 @@ HOSTS = {"Alex": "Kore", "Sam": "Puck"}  # speaker name -> Gemini voice
 SAMPLE_RATE = 24000  # Gemini tts output: 16-bit mono pcm at 24 kHz
 TTS_CHUNK_CHARS = 3500  # tts requests are limited in length, so the script is voiced in pieces
 SCRIPTS_DIR = Path(__file__).parents[2] / "scripts"  # generated scripts, never committed
-RETRY_WAITS = (120, 240, 480, 960)  # seconds between 5 attempts, about 30 minutes in all
+RETRY_WAITS = (120, 240, 480, 960)  # seconds between 5 rounds over the models, about 30 minutes in all
 SERVER_ERRORS = (errors.ServerError, InternalServerError)  # 5xx, such as 503 "high demand"
 PROMPT_FILE = Path(__file__).parents[2] / "prompts" / "podcast.md"  # edit this file to change the episode style
 
@@ -131,27 +131,34 @@ def get_text(data: dict) -> str | None:
     return None
 
 
-def with_retry(call: Callable[[], T], waits: tuple[int, ...] = RETRY_WAITS) -> T:
-    """Calls Gemini, retrying on server errors with a growing wait.
+def with_retry(call: Callable[[str], T], models: tuple[str, ...], waits: tuple[int, ...] = RETRY_WAITS) -> T:
+    """Calls Gemini, falling through the models on server errors.
+
+    A server error moves straight on to the next model. Only when every model
+    fails does it sleep and start the list again, with a growing wait.
 
     Args:
-        call: Function making one Gemini request.
-        waits: Seconds to sleep before each retry; the call is tried
+        call: Function making one Gemini request with the given model.
+        models: Model names in order of preference.
+        waits: Seconds to sleep between rounds; the models are tried
             `len(waits) + 1` times.
 
     Returns:
         Whatever `call` returns.
 
     Raises:
-        errors.ServerError: If the last attempt fails too.
+        errors.ServerError: If the last model in the last round fails too.
     """
-    for wait in waits:
+    tries = [(model, wait) for wait in (*waits, None) for model in models]
+    for model, wait in tries[:-1]:
         try:
-            return call()
+            return call(model)
         except SERVER_ERRORS as error:
-            print(f"gemini server error ({error}), retrying in {wait} s")
-            time.sleep(wait)
-    return call()
+            print(f"gemini server error on {model} ({error})")
+            if model == models[-1]:  # end of a round
+                print(f"all models busy, retrying in {wait} s")
+                time.sleep(wait)
+    return call(tries[-1][0])
 
 
 def write_script(client: genai.Client, data: dict, text: str) -> str:
@@ -170,7 +177,10 @@ def write_script(client: genai.Client, data: dict, text: str) -> str:
         .replace("{title}", data["title"])
         .replace("{text}", text[:200_000])  # replace, not format, so braces in the paper are safe
     )
-    response = with_retry(lambda: client.models.generate_content(model=GEMINI_TEXT_MODEL, contents=prompt))
+    response = with_retry(
+        lambda model: client.models.generate_content(model=model, contents=prompt), GEMINI_TEXT_MODELS
+    )
+    print(f"script written by {response.model_version}")
     return response.text.strip()
 
 
@@ -221,12 +231,13 @@ def synthesize(client: genai.Client, script: str) -> bytes:
             for speaker, text in piece
         ]
         interaction = with_retry(
-            lambda: client.interactions.create(
-                model=GEMINI_TTS_MODEL,
+            lambda model: client.interactions.create(
+                model=model,
                 input=[{"type": "user_input", "content": content}],
                 response_format={"type": "audio", "mime_type": "audio/l16"},  # raw pcm, so chunks can be joined
                 generation_config={"speech_config": {"speakers": speakers}},
-            )
+            ),
+            (GEMINI_TTS_MODEL,),  # one voice model, so the hosts sound the same throughout
         )
         mp3 += encoder.encode(base64.b64decode(interaction.output_audio.data))
     return mp3 + encoder.flush()
@@ -302,7 +313,9 @@ def run(directory: Path = PODCASTS_DIR, only_key: str | None = None, pdf: Path |
         if text is None:
             zotero.add_tags(item, ["no-pdf"])
             continue
-        client = genai.Client(api_key=env("GEMINI_API_KEY"), http_options={"api_version": "v1beta"})
+        client = genai.Client(  # the sdk's own retries would hold a busy model for minutes; with_retry handles them
+            api_key=env("GEMINI_API_KEY"), http_options={"api_version": "v1beta", "retry_options": {"attempts": 1}}
+        )
         name = file_name(item, date.today())
         script_file = SCRIPTS_DIR / name.replace(".mp3", ".txt")
         if not script_file.exists():  # a retry after a failed voicing reuses the script

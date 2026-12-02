@@ -153,25 +153,54 @@ def test_upgrade_preprint_leaves_unpublished_alone(monkeypatch):
     assert podcast.upgrade_preprint(None, item) is item
 
 
+def _busy():
+    return podcast.errors.ServerError(503, {"error": {"message": "high demand"}})
+
+
 def test_with_retry_retries_server_errors_then_gives_up(monkeypatch):
     sleeps = []
     monkeypatch.setattr(podcast.time, "sleep", sleeps.append)
     calls = []
 
-    def flaky():
-        calls.append(1)
+    def flaky(model):
+        calls.append(model)
         if len(calls) < 3:
-            raise podcast.errors.ServerError(503, {"error": {"message": "high demand"}})
+            raise _busy()
         return "ok"
 
-    assert podcast.with_retry(flaky, waits=(1, 2, 3)) == "ok"
+    assert podcast.with_retry(flaky, ("a",), waits=(1, 2, 3)) == "ok"
     assert sleeps == [1, 2]
 
-    def always():
-        raise podcast.errors.ServerError(503, {"error": {"message": "high demand"}})
+    def always(model):
+        raise _busy()
 
     with pytest.raises(podcast.errors.ServerError):
-        podcast.with_retry(always, waits=(1, 2))
+        podcast.with_retry(always, ("a",), waits=(1, 2))
+
+
+def test_with_retry_falls_through_models_before_waiting(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(podcast.time, "sleep", sleeps.append)
+    calls = []
+
+    def first_busy(model):
+        calls.append(model)
+        if model == "a":
+            raise _busy()
+        return model
+
+    assert podcast.with_retry(first_busy, ("a", "b"), waits=(1,)) == "b"
+    assert calls == ["a", "b"] and sleeps == []
+
+    calls.clear()
+
+    def always(model):
+        calls.append(model)
+        raise _busy()
+
+    with pytest.raises(podcast.errors.ServerError):
+        podcast.with_retry(always, ("a", "b"), waits=(1, 2))
+    assert calls == ["a", "b"] * 3 and sleeps == [1, 2]
 
 
 def _tagged(key, *tags, item_type="journalArticle"):
