@@ -17,7 +17,8 @@ Put these in `~/.config/secrets.zsh`:
 ```
 export ZOTERO_API_KEY=...      # zotero.org/settings/keys, read and write
 export ZOTERO_USER_ID=...      # same page, "your userID for use in API calls"
-export GEMINI_API_KEY=...      # aistudio.google.com, free tier
+export ANTHROPIC_API_KEY=...   # platform.claude.com, writes the script (claude sonnet 5.5, ~$0.13 an episode)
+export GEMINI_API_KEY=...      # aistudio.google.com, free tier, voices the script
 export UNPAYWALL_EMAIL=...     # any address; unpaywall requires one per request
 ```
 

@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from typing import TypeVar
 
+import anthropic
 import lameenc
 from pypdf import PdfReader
 from google import genai
@@ -19,7 +20,7 @@ from google.genai._interactions import InternalServerError  # the Interactions A
 from mutagen.id3 import COMM, ID3, TIT2, TPE1, WOAF
 
 from paper_podcast import sources
-from paper_podcast.config import GEMINI_TEXT_MODELS, GEMINI_TTS_MODEL, PODCASTS_DIR, env
+from paper_podcast.config import CLAUDE_TEXT_MODEL, GEMINI_TTS_MODEL, PODCASTS_DIR, env
 from paper_podcast.identifiers import arxiv_id
 from paper_podcast.pick import split_kinds, to_read
 from paper_podcast.zotero import Zotero
@@ -29,8 +30,12 @@ HOSTS = {"Alex": "Kore", "Sam": "Puck"}  # speaker name -> Gemini voice
 SAMPLE_RATE = 24000  # Gemini tts output: 16-bit mono pcm at 24 kHz
 TTS_CHUNK_CHARS = 3500  # tts requests are limited in length, so the script is voiced in pieces
 SCRIPTS_DIR = Path(__file__).parents[2] / "scripts"  # generated scripts, never committed
-RETRY_WAITS = (120, 240, 480, 960)  # seconds between 5 rounds over the models, about 30 minutes in all
-SERVER_ERRORS = (errors.ServerError, InternalServerError)  # 5xx, such as 503 "high demand"
+RETRY_WAITS = (120, 240, 480, 960)  # seconds between 5 attempts, about 30 minutes in all
+SERVER_ERRORS = (  # 5xx, such as gemini's 503 "high demand" or claude's 529 "overloaded"
+    errors.ServerError,
+    InternalServerError,
+    anthropic.InternalServerError,
+)
 PROMPT_FILE = Path(__file__).parents[2] / "prompts" / "podcast.md"  # edit this file to change the episode style
 
 for _name in ("pypdf", "fontTools"):  # pypdf floods the log with font warnings
@@ -131,57 +136,62 @@ def get_text(data: dict) -> str | None:
     return None
 
 
-def with_retry(call: Callable[[str], T], models: tuple[str, ...], waits: tuple[int, ...] = RETRY_WAITS) -> T:
-    """Calls Gemini, falling through the models on server errors.
-
-    A server error moves straight on to the next model. Only when every model
-    fails does it sleep and start the list again, with a growing wait.
+def with_retry(call: Callable[[], T], waits: tuple[int, ...] = RETRY_WAITS) -> T:
+    """Calls Claude or Gemini, retrying on server errors with a growing wait.
 
     Args:
-        call: Function making one Gemini request with the given model.
-        models: Model names in order of preference.
-        waits: Seconds to sleep between rounds; the models are tried
+        call: Function making one request.
+        waits: Seconds to sleep before each retry; the call is tried
             `len(waits) + 1` times.
 
     Returns:
         Whatever `call` returns.
 
     Raises:
-        errors.ServerError: If the last model in the last round fails too.
+        errors.ServerError | InternalServerError | anthropic.InternalServerError:
+            If the last attempt fails too.
     """
-    tries = [(model, wait) for wait in (*waits, None) for model in models]
-    for model, wait in tries[:-1]:
+    for wait in waits:
         try:
-            return call(model)
+            return call()
         except SERVER_ERRORS as error:
-            print(f"gemini server error on {model} ({error})")
-            if model == models[-1]:  # end of a round
-                print(f"all models busy, retrying in {wait} s")
-                time.sleep(wait)
-    return call(tries[-1][0])
+            print(f"server error ({error}), retrying in {wait} s")
+            time.sleep(wait)
+    return call()
 
 
-def write_script(client: genai.Client, data: dict, text: str) -> str:
-    """Has Gemini write the two-host script.
+def write_script(client: anthropic.Anthropic, data: dict, text: str) -> str:
+    """Has Claude write the two-host script.
 
     Args:
-        client: Gemini client.
+        client: Claude client.
         data: The item's `data` dict.
         text: Paper text.
 
     Returns:
         The script, one `Alex:`/`Sam:` line per turn.
+
+    Raises:
+        RuntimeError: If Claude stops early (refusal or token limit), so a
+            partial script is never saved and reused.
     """
     prompt = (
         PROMPT_FILE.read_text()
         .replace("{title}", data["title"])
         .replace("{text}", text[:200_000])  # replace, not format, so braces in the paper are safe
     )
-    response = with_retry(
-        lambda model: client.models.generate_content(model=model, contents=prompt), GEMINI_TEXT_MODELS
-    )
-    print(f"script written by {response.model_version}")
-    return response.text.strip()
+
+    def ask() -> anthropic.types.Message:
+        # streamed, since a long paper in and a long script out can outlast a plain request's timeout
+        with client.messages.stream(
+            model=CLAUDE_TEXT_MODEL, max_tokens=64000, messages=[{"role": "user", "content": prompt}]
+        ) as stream:
+            return stream.get_final_message()
+
+    message = with_retry(ask)
+    if message.stop_reason != "end_turn":
+        raise RuntimeError(f"claude stopped early ({message.stop_reason}), no script saved")
+    return "".join(block.text for block in message.content if block.type == "text").strip()
 
 
 def _turns(script: str) -> list[tuple[str, str]]:
@@ -231,13 +241,12 @@ def synthesize(client: genai.Client, script: str) -> bytes:
             for speaker, text in piece
         ]
         interaction = with_retry(
-            lambda model: client.interactions.create(
-                model=model,
+            lambda: client.interactions.create(
+                model=GEMINI_TTS_MODEL,
                 input=[{"type": "user_input", "content": content}],
                 response_format={"type": "audio", "mime_type": "audio/l16"},  # raw pcm, so chunks can be joined
                 generation_config={"speech_config": {"speakers": speakers}},
-            ),
-            (GEMINI_TTS_MODEL,),  # one voice model, so the hosts sound the same throughout
+            )
         )
         mp3 += encoder.encode(base64.b64decode(interaction.output_audio.data))
     return mp3 + encoder.flush()
@@ -313,18 +322,17 @@ def run(directory: Path = PODCASTS_DIR, only_key: str | None = None, pdf: Path |
         if text is None:
             zotero.add_tags(item, ["no-pdf"])
             continue
-        client = genai.Client(  # the sdk's own retries would hold a busy model for minutes; with_retry handles them
-            api_key=env("GEMINI_API_KEY"), http_options={"api_version": "v1beta", "retry_options": {"attempts": 1}}
-        )
         name = file_name(item, date.today())
         script_file = SCRIPTS_DIR / name.replace(".mp3", ".txt")
         if not script_file.exists():  # a retry after a failed voicing reuses the script
             SCRIPTS_DIR.mkdir(exist_ok=True)
-            script_file.write_text(write_script(client, item["data"], text))
+            claude = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"))
+            script_file.write_text(write_script(claude, item["data"], text))
         script = script_file.read_text()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / name
-        path.write_bytes(synthesize(client, script))
+        gemini = genai.Client(api_key=env("GEMINI_API_KEY"), http_options={"api_version": "v1beta"})
+        path.write_bytes(synthesize(gemini, script))
         tag_mp3(path, item)
         zotero.add_tags(item, ["podcasted"])
         print(f"saved {path}")

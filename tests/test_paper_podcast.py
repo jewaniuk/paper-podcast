@@ -1,7 +1,10 @@
 import random
 import sys
 from datetime import date
+from types import SimpleNamespace
 
+import anthropic
+import httpx2
 import pytest
 
 from paper_podcast import cli, enrich, pick, podcast
@@ -153,54 +156,68 @@ def test_upgrade_preprint_leaves_unpublished_alone(monkeypatch):
     assert podcast.upgrade_preprint(None, item) is item
 
 
-def _busy():
+def _gemini_busy():
     return podcast.errors.ServerError(503, {"error": {"message": "high demand"}})
 
 
-def test_with_retry_retries_server_errors_then_gives_up(monkeypatch):
+def _claude_overloaded():
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    return anthropic.OverloadedError("overloaded", response=httpx2.Response(529, request=request), body=None)
+
+
+@pytest.mark.parametrize("busy", [_gemini_busy, _claude_overloaded])
+def test_with_retry_retries_server_errors_then_gives_up(monkeypatch, busy):
     sleeps = []
     monkeypatch.setattr(podcast.time, "sleep", sleeps.append)
     calls = []
 
-    def flaky(model):
-        calls.append(model)
+    def flaky():
+        calls.append(1)
         if len(calls) < 3:
-            raise _busy()
+            raise busy()
         return "ok"
 
-    assert podcast.with_retry(flaky, ("a",), waits=(1, 2, 3)) == "ok"
+    assert podcast.with_retry(flaky, waits=(1, 2, 3)) == "ok"
     assert sleeps == [1, 2]
 
-    def always(model):
-        raise _busy()
+    def always():
+        raise busy()
 
-    with pytest.raises(podcast.errors.ServerError):
-        podcast.with_retry(always, ("a",), waits=(1, 2))
+    with pytest.raises(podcast.SERVER_ERRORS):
+        podcast.with_retry(always, waits=(1, 2))
 
 
-def test_with_retry_falls_through_models_before_waiting(monkeypatch):
-    sleeps = []
-    monkeypatch.setattr(podcast.time, "sleep", sleeps.append)
-    calls = []
+class _FakeStream:
+    def __init__(self, message):
+        self.message = message
 
-    def first_busy(model):
-        calls.append(model)
-        if model == "a":
-            raise _busy()
-        return model
+    def __enter__(self):
+        return self
 
-    assert podcast.with_retry(first_busy, ("a", "b"), waits=(1,)) == "b"
-    assert calls == ["a", "b"] and sleeps == []
+    def __exit__(self, *exc):
+        return False
 
-    calls.clear()
+    def get_final_message(self):
+        return self.message
 
-    def always(model):
-        calls.append(model)
-        raise _busy()
 
-    with pytest.raises(podcast.errors.ServerError):
-        podcast.with_retry(always, ("a", "b"), waits=(1, 2))
-    assert calls == ["a", "b"] * 3 and sleeps == [1, 2]
+class _FakeClaude:
+    def __init__(self, stop_reason, texts):
+        blocks = [SimpleNamespace(type="thinking", thinking="")]
+        blocks += [SimpleNamespace(type="text", text=t) for t in texts]
+        message = SimpleNamespace(stop_reason=stop_reason, content=blocks)
+        self.prompts = []
+        self.messages = SimpleNamespace(stream=lambda **kw: self.prompts.append(kw) or _FakeStream(message))
+
+
+def test_write_script_joins_text_and_rejects_early_stops():
+    data = {"title": "A {braced} title"}
+    claude = _FakeClaude("end_turn", ["Alex: hi\n", "Sam: hello\n"])
+    assert podcast.write_script(claude, data, "paper text") == "Alex: hi\nSam: hello"
+    assert "A {braced} title" in claude.prompts[0]["messages"][0]["content"]
+
+    with pytest.raises(RuntimeError, match="max_tokens"):
+        podcast.write_script(_FakeClaude("max_tokens", ["Alex: hi"]), data, "paper text")
 
 
 def _tagged(key, *tags, item_type="journalArticle"):
